@@ -1,0 +1,84 @@
+# The Sarathi Logistics pipeline job: dependent notebook tasks
+#   ingestion -> the_trusted_layer -> quality_gate -> driver_history -> the_business_model
+# Mirrors the workspace job " Paper PE-SL-03". The notebooks stay in the project
+# folder (source: WORKSPACE) and receive the job's run-time parameters via the
+# {{job.parameters.*}} dynamic values; the audit task gets {{job.run_id}}.
+
+resources:
+  jobs:
+    paper_pe_sl_03:
+      name: 'Paper PE-SL-03'
+
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+        - name: event_delivery_number
+          default: ${var.event_delivery_number}
+        - name: reference_date
+          default: ${var.reference_date}
+
+      email_notifications:
+        no_alert_for_skipped_runs: false
+
+      queue:
+        enabled: true
+
+      max_concurrent_runs: 1
+
+      performance_target: PERFORMANCE_OPTIMIZED
+
+      tasks:
+        - task_key: ingestion
+          notebook_task:
+            notebook_path: '/Workspace/Users/deepaksinghal@cyntexa.com/Paper-PE-SL-03/PE-SL-03_1372/bronze'
+            source: WORKSPACE
+            base_parameters:
+              catalog: '{{job.parameters.catalog}}'
+              event_delivery_number: '{{job.parameters.event_delivery_number}}'
+          environment_key: ingestion_environment
+
+        - task_key: the_trusted_layer
+          depends_on:
+            - task_key: ingestion
+          notebook_task:
+            notebook_path: '/Workspace/Users/deepaksinghal@cyntexa.com/Paper-PE-SL-03/PE-SL-03_1372/silver(trusted layer)'
+            source: WORKSPACE
+            base_parameters:
+              catalog: '{{job.parameters.catalog}}'
+              reference_date: '{{job.parameters.reference_date}}'
+              event_delivery_number: '{{job.parameters.event_delivery_number}}'
+
+        - task_key: quality_gate
+          depends_on:
+            - task_key: the_trusted_layer
+          notebook_task:
+            notebook_path: '/Workspace/Users/deepaksinghal@cyntexa.com/Paper-PE-SL-03/PE-SL-03_1372/quality gate'
+            source: WORKSPACE
+            base_parameters:
+              catalog: '{{job.parameters.catalog}}'
+
+        - task_key: driver_history
+          depends_on:
+            - task_key: quality_gate
+          notebook_task:
+            notebook_path: '/Workspace/Users/deepaksinghal@cyntexa.com/Paper-PE-SL-03/PE-SL-03_1372/silver(driver history)'
+            source: WORKSPACE
+            base_parameters:
+              catalog: '{{job.parameters.catalog}}'
+
+        - task_key: the_business_model
+          depends_on:
+            - task_key: driver_history
+          notebook_task:
+            notebook_path: '/Workspace/Users/deepaksinghal@cyntexa.com/Paper-PE-SL-03/PE-SL-03_1372/gold(business model)'
+            source: WORKSPACE
+            base_parameters:
+              catalog: '{{job.parameters.catalog}}'
+              reference_date: '{{job.parameters.reference_date}}'
+              event_delivery_number: '{{job.parameters.event_delivery_number}}'
+              run_id: '{{job.run_id}}'
+
+      environments:
+        - environment_key: ingestion_environment
+          spec:
+            environment_version: '6'

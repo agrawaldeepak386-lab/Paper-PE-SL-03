@@ -1,0 +1,51 @@
+# Declarative Automation Bundle definition for paper_pe_sl_03.
+# Defines the Sarathi Logistics pipeline job — ingestion -> trusted layer ->
+# quality gate -> driver history -> business model — mirroring the workspace
+# job " Paper PE-SL-03". See https://docs.databricks.com/dev-tools/bundles/index.html.
+
+bundle:
+  name: paper_pe_sl_03
+  uuid: a5b65eb6-2141-4ce2-bb7e-c244cf887128
+
+include:
+  - resources/*.yml
+
+# Defaults for the job's run-time parameters. They feed the job parameter
+# defaults below; each run can still override them from the Jobs UI or API.
+variables:
+  catalog:
+    description: Unity Catalog the pipeline runs against
+    default: sarathi
+  event_delivery_number:
+    description: How many event deliveries (batches) to ingest, 1..3
+    default: '3'
+  reference_date:
+    description: Reference date for the trusted-layer cutoffs (yyyy-mm-dd)
+    default: '2026-11-30'
+
+targets:
+  dev:
+    # Development target: deployed resources get a '[dev <user>]' prefix and
+    # any job schedules/triggers are paused by default.
+    mode: development
+    default: true
+    workspace:
+      host: https://dbc-3de2c0ab-4a97.cloud.databricks.com
+    variables:
+      catalog: sarathi
+      event_delivery_number: '3'
+      reference_date: '2026-11-30'
+
+  prod:
+    mode: production
+    workspace:
+      host: https://dbc-3de2c0ab-4a97.cloud.databricks.com
+      # Deploy to a fixed path so production has a single copy.
+      root_path: /Workspace/Users/deepaksinghal@cyntexa.com/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      catalog: sarathi
+      event_delivery_number: '3'
+      reference_date: '2026-11-30'
+    permissions:
+      - user_name: deepaksinghal@cyntexa.com
+        level: CAN_MANAGE
