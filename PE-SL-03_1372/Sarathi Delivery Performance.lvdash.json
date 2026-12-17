@@ -1,0 +1,658 @@
+{
+  "datasets": [
+    {
+      "name": "deliveries",
+      "displayName": "Delivered shipments",
+      "queryLines": [
+        "SELECT f.shipment_id,\n",
+        "       f.service_level,\n",
+        "       oh.region AS origin_region,\n",
+        "       dh.region AS destination_region,\n",
+        "       DATE_TRUNC('week', CAST(from_utc_timestamp(f.booked_on, 'Asia/Kolkata') AS DATE)) AS booking_week,\n",
+        "       CASE WHEN f.delivered_time <= f.promised_time THEN 1.0 ELSE 0.0 END AS on_time_flag,\n",
+        "       CASE WHEN f.delivered_time >  f.promised_time THEN 1.0 ELSE 0.0 END AS late_flag\n",
+        "FROM sarathi.gold.fact_shipment f\n",
+        "JOIN sarathi.gold.dim_hub oh ON oh.hub_key = f.origin_hub_key\n",
+        "JOIN sarathi.gold.dim_hub dh ON dh.hub_key = f.destination_hub_key\n",
+        "WHERE f.delivered_time IS NOT NULL"
+      ]
+    },
+    {
+      "name": "hub_dwell",
+      "displayName": "Hub dwell visits",
+      "queryLines": [
+        "WITH ev AS (\n",
+        "  SELECT e.shipment_key, e.hub_key, e.event_type, e.event_timestamp\n",
+        "  FROM sarathi.gold.fact_tracking_event e\n",
+        "  WHERE e.event_type IN ('ARRIVED_HUB', 'DEPARTED_HUB')\n",
+        ")\n",
+        ",pairs AS (\n",
+        "  SELECT a.shipment_key,\n",
+        "         a.hub_key,\n",
+        "         a.event_timestamp AS arrival_at,\n",
+        "         MIN(d.event_timestamp) AS departure_at\n",
+        "  FROM ev a\n",
+        "  LEFT JOIN ev d\n",
+        "         ON  d.shipment_key = a.shipment_key\n",
+        "         AND d.hub_key = a.hub_key\n",
+        "         AND d.event_type = 'DEPARTED_HUB'\n",
+        "         AND d.event_timestamp > a.event_timestamp\n",
+        "  WHERE a.event_type = 'ARRIVED_HUB'\n",
+        "  GROUP BY a.shipment_key, a.hub_key, a.event_timestamp\n",
+        ")\n",
+        ",dwell AS (\n",
+        "  SELECT p.hub_key,\n",
+        "         h.hub_code,\n",
+        "         (unix_timestamp(p.departure_at) - unix_timestamp(p.arrival_at)) / 3600.0 AS dwell_hours,\n",
+        "         f.service_level,\n",
+        "         oh.region AS origin_region\n",
+        "  FROM pairs p\n",
+        "  JOIN sarathi.gold.dim_hub h ON h.hub_key = p.hub_key\n",
+        "  JOIN sarathi.gold.fact_shipment f ON f.shipment_key = p.shipment_key\n",
+        "  JOIN sarathi.gold.dim_hub oh ON oh.hub_key = f.origin_hub_key\n",
+        "  WHERE p.departure_at IS NOT NULL\n",
+        ")\n",
+        "SELECT hub_code, dwell_hours, service_level, origin_region FROM dwell"
+      ]
+    },
+    {
+      "name": "billing_reconciliation",
+      "displayName": "Billing reconciliation cases",
+      "queryLines": [
+        "WITH inv AS (\n",
+        "  SELECT invoice_id, TRIM(customer_id) AS customer_id, shipment_id, invoice_date,\n",
+        "         billed_amount_inr,\n",
+        "         ROW_NUMBER() OVER (PARTITION BY shipment_id ORDER BY invoice_date, invoice_id) AS inv_rn\n",
+        "  FROM sarathi.bronze.invoices\n",
+        ")\n",
+        ",classified AS (\n",
+        "  SELECT i.invoice_id,\n",
+        "         i.shipment_id,\n",
+        "         i.billed_amount_inr,\n",
+        "         f.service_level,\n",
+        "         oh.region AS origin_region,\n",
+        "         CASE\n",
+        "           WHEN f.shipment_key IS NULL                     THEN 'UNKNOWN_SHIPMENT'\n",
+        "           WHEN i.inv_rn > 1                               THEN 'DUPLICATE_INVOICE'\n",
+        "           WHEN i.billed_amount_inr - f.freight_amount > 1 THEN 'OVERBILLED'\n",
+        "           WHEN f.freight_amount - i.billed_amount_inr > 1 THEN 'UNDERBILLED'\n",
+        "           ELSE 'MATCHED'\n",
+        "         END AS category,\n",
+        "         CASE WHEN f.shipment_key IS NOT NULL AND i.inv_rn = 1\n",
+        "              THEN i.billed_amount_inr - f.freight_amount\n",
+        "         END AS freight_variance_inr\n",
+        "  FROM inv i\n",
+        "  LEFT JOIN sarathi.gold.fact_shipment f ON f.shipment_id = i.shipment_id\n",
+        "  LEFT JOIN sarathi.gold.dim_hub oh ON oh.hub_key = f.origin_hub_key\n",
+        ")\n",
+        ",not_invoiced AS (\n",
+        "  SELECT CONCAT('NI-', f.shipment_id) AS invoice_id,\n",
+        "         f.shipment_id,\n",
+        "         0.0 AS billed_amount_inr,\n",
+        "         f.service_level,\n",
+        "         oh.region AS origin_region,\n",
+        "         'NOT_INVOICED' AS category,\n",
+        "         -f.freight_amount AS freight_variance_inr\n",
+        "  FROM sarathi.gold.fact_shipment f\n",
+        "  JOIN sarathi.gold.dim_hub oh ON oh.hub_key = f.origin_hub_key\n",
+        "  WHERE f.delivered_time IS NOT NULL\n",
+        "    AND CAST(from_utc_timestamp(f.delivered_time, 'Asia/Kolkata') AS DATE) <= DATE'2026-11-26'\n",
+        "    AND f.shipment_id NOT IN (SELECT shipment_id FROM sarathi.bronze.invoices)\n",
+        ")\n",
+        "SELECT category, billed_amount_inr, COALESCE(freight_variance_inr, 0.0) AS freight_variance_filled, service_level, origin_region FROM classified\n",
+        "UNION ALL\n",
+        "SELECT category, billed_amount_inr, COALESCE(freight_variance_inr, 0.0) AS freight_variance_filled, service_level, origin_region FROM not_invoiced"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "global_filters",
+      "displayName": "Filters",
+      "layout": [
+        {
+          "widget": {
+            "name": "service_level_filter",
+            "queries": [
+              {
+                "name": "sl_deliveries",
+                "query": {
+                  "datasetName": "deliveries",
+                  "fields": [
+                    {
+                      "name": "service_level",
+                      "expression": "`service_level`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "sl_dwell",
+                "query": {
+                  "datasetName": "hub_dwell",
+                  "fields": [
+                    {
+                      "name": "service_level",
+                      "expression": "`service_level`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "sl_recon",
+                "query": {
+                  "datasetName": "billing_reconciliation",
+                  "fields": [
+                    {
+                      "name": "service_level",
+                      "expression": "`service_level`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "showTitle": true,
+                "title": "Service level"
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "service_level",
+                    "queryName": "sl_deliveries"
+                  },
+                  {
+                    "fieldName": "service_level",
+                    "queryName": "sl_dwell"
+                  },
+                  {
+                    "fieldName": "service_level",
+                    "queryName": "sl_recon"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "origin_region_filter",
+            "queries": [
+              {
+                "name": "or_deliveries",
+                "query": {
+                  "datasetName": "deliveries",
+                  "fields": [
+                    {
+                      "name": "origin_region",
+                      "expression": "`origin_region`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "or_dwell",
+                "query": {
+                  "datasetName": "hub_dwell",
+                  "fields": [
+                    {
+                      "name": "origin_region",
+                      "expression": "`origin_region`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "or_recon",
+                "query": {
+                  "datasetName": "billing_reconciliation",
+                  "fields": [
+                    {
+                      "name": "origin_region",
+                      "expression": "`origin_region`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "showTitle": true,
+                "title": "Origin region"
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "origin_region",
+                    "queryName": "or_deliveries"
+                  },
+                  {
+                    "fieldName": "origin_region",
+                    "queryName": "or_dwell"
+                  },
+                  {
+                    "fieldName": "origin_region",
+                    "queryName": "or_recon"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+      "layoutVersion": "GRID_V1"
+    },
+    {
+      "name": "delivery_performance",
+      "displayName": "Delivery Performance",
+      "layout": [
+        {
+          "widget": {
+            "name": "page_title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Sarathi Delivery Performance\n",
+                "On-time trend, regional late rates, hub dwell and billing reconciliation — filter by service level and origin region."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_delivered",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "deliveries",
+                  "fields": [
+                    {
+                      "name": "delivered_shipments",
+                      "expression": "COUNT(*)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "showTitle": true,
+                "title": "Delivered shipments"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "delivered_shipments",
+                  "displayName": "Delivered shipments",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_on_time",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "deliveries",
+                  "fields": [
+                    {
+                      "name": "on_time_rate",
+                      "expression": "AVG(`on_time_flag`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "showTitle": true,
+                "title": "On-time delivery rate"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "on_time_rate",
+                  "displayName": "On-time rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "chart_weekly_ontime",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "deliveries",
+                  "fields": [
+                    {
+                      "name": "booking_week",
+                      "expression": "`booking_week`"
+                    },
+                    {
+                      "name": "on_time_rate",
+                      "expression": "AVG(`on_time_flag`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "frame": {
+                "showTitle": true,
+                "title": "Weekly on-time delivery rate (booking weeks, Mon–Sun)"
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "booking_week",
+                  "displayName": "Booking week",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "on_time_rate",
+                  "displayName": "On-time rate",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "chart_late_by_region",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "deliveries",
+                  "fields": [
+                    {
+                      "name": "origin_region",
+                      "expression": "`origin_region`"
+                    },
+                    {
+                      "name": "destination_region",
+                      "expression": "`destination_region`"
+                    },
+                    {
+                      "name": "late_rate",
+                      "expression": "AVG(`late_flag`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "showTitle": true,
+                "title": "Late-delivery rate by origin × destination region"
+              },
+              "mark": {
+                "layout": "group"
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "origin_region",
+                  "displayName": "Origin region",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "late_rate",
+                  "displayName": "Late rate",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "destination_region",
+                  "displayName": "Destination region",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "chart_hub_dwell",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "hub_dwell",
+                  "fields": [
+                    {
+                      "name": "hub_code",
+                      "expression": "`hub_code`"
+                    },
+                    {
+                      "name": "avg_dwell_hours",
+                      "expression": "AVG(`dwell_hours`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "showTitle": true,
+                "title": "Hub dwell time — average hours, arrival to next departure"
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "hub_code",
+                  "displayName": "Hub",
+                  "scale": {
+                    "type": "categorical",
+                    "categorySize": {
+                      "type": "number-of-categories",
+                      "number": 8
+                    },
+                    "sort": {
+                      "by": "measure-reversed",
+                      "measure": {
+                        "fieldName": "avg_dwell_hours"
+                      }
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "avg_dwell_hours",
+                  "displayName": "Avg dwell (h)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 8,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "chart_recon_category",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "billing_reconciliation",
+                  "fields": [
+                    {
+                      "name": "category",
+                      "expression": "`category`"
+                    },
+                    {
+                      "name": "variance_inr",
+                      "expression": "SUM(`freight_variance_filled`)"
+                    },
+                    {
+                      "name": "cases",
+                      "expression": "COUNT(*)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "showTitle": true,
+                "title": "Billing reconciliation — freight variance by category (INR)"
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "category",
+                  "displayName": "Category",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "variance_inr",
+                  "displayName": "Freight variance (INR)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "extra": [
+                  {
+                    "fieldName": "cases",
+                    "displayName": "Cases"
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 8,
+            "width": 6,
+            "height": 6
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    }
+  ]
+}
